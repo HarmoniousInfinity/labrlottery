@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LabrLottery</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root{
+    --bg:#12161f; --cell-bg:#1e2430; --border:#0030aa; --dup-bg:#008428;
+    --text:#e8e8e8; --muted:#9aa3b2;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  .wrap{max-width:480px;margin:0 auto;padding:10px 10px calc(10px + env(safe-area-inset-bottom))}
+  
+  
+  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+  
+  
+  .bottom-row{
+    display:flex;
+    justify-content:center;
+    gap:8px;
+    margin-top:8px;
+  }
+  
+  .cell{aspect-ratio:96/118;background:var(--cell-bg);border:2px solid var(--border);
+    border-radius:8px;display:flex;align-items:center;justify-content:center;
+    font-size:clamp(14px,5vw,26px);font-weight:bold;text-align:center;
+    line-height:1.05;padding:2px;overflow:hidden;cursor:pointer}
+  .cell.dup{background:var(--dup-bg)}
+  
+  
+  #bottomRow .cell{
+    width:calc((100% - 24px) / 4);  
+    flex-shrink:0;
+  }
+  
+  .btns{display:flex;gap:8px;margin-top:12px}
+  .btns button{flex:1;padding:10px 4px;font-size:14px;border-radius:8px;
+    border:1px solid var(--border);background:var(--cell-bg);color:var(--text);cursor:pointer}
+  .btns button:active{filter:brightness(1.3)}
+  
+  /* Шторка выбора */
+  .sheet-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;z-index:9}
+  .sheet{position:fixed;left:0;right:0;bottom:0;z-index:10;background:#1a2030;
+    border-radius:14px 14px 0 0;padding:8px 8px calc(8px + env(safe-area-inset-bottom));
+    max-height:70vh;overflow:auto;display:none}
+  .sheet.open,.sheet-backdrop.open{display:block}
+  .sheet button{display:block;width:100%;padding:12px;margin:4px 0;font-size:18px;
+    border-radius:8px;border:1px solid #2a3242;background:#232b3d;color:var(--text);cursor:pointer;text-align:center}
+  .sheet button:active{filter:brightness(1.4)}
+  .sheet .clear{color:#ef5350;border-color:#5a2a2a}
+  
+  .status{color:var(--muted);font-size:12px;text-align:center;margin-top:6px;min-height:1em}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="grid" id="grid"></div>
+  <div class="bottom-row" id="bottomRow"></div>
+  <div class="btns">
+    <button id="btnSave">Сохранить…</button>
+    <button id="btnLoad">Загрузить…</button>
+    <button id="btnClear">Очистить</button>
+  </div>
+  <div class="status" id="status"></div>
+</div>
+
+<div class="sheet-backdrop" id="backdrop"></div>
+<div class="sheet" id="sheet"></div>
+<input type="file" id="fileInput" accept=".json,application/json" style="display:none">
+<textarea id="clipboardArea" style="position:absolute;left:-9999px;top:-9999px" readonly></textarea>
+
+<script>
+
+const CONSTANTS = [
+  ["1G",   "gold",  2],
+  ["3G",   "gold",  2],
+  ["5G",   "gold",  2],
+  ["20G",  "gold",  3],
+  ["100B", "bones", 2],
+  ["250B", "bones", 2],
+  ["50L",  "labr",  2],
+  ["250L", "labr",  2],
+  ["BOMB", "bomb",  20],   
+  ["EYE",  "eye",   20],
+];
+const TYPE_COLORS = {
+  gold:  "#f0ff00",
+  bones: "#808080",
+  labr:  "#dc8700",
+  bomb:  "#ffffff",
+  eye:   "#00eeff",
+};
+const SYMBOLS = {          
+  BOMB: "💣",
+  EYE:  "◉",
+};
+const COLS = 4, ROWS_MAIN = 4, BOTTOM_COUNT = 3;
+const TOTAL = COLS * ROWS_MAIN + BOTTOM_COUNT;
+
+
+const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+let useCloud = false;
+if (tg) {
+  try { tg.ready(); tg.expand(); } catch(e){}
+  useCloud = !!(tg.CloudStorage && typeof tg.CloudStorage.setItem === "function");
+}
+const LS_KEY = "labrlottery.values";
+
+let statusTimer=null;
+function setStatus(t){
+  const el=document.getElementById("status"); el.textContent=t;
+  clearTimeout(statusTimer); statusTimer=setTimeout(()=>el.textContent="",2000);
+}
+
+async function saveState(vals){
+  const json = JSON.stringify({values:vals});
+  if (useCloud){
+    try { await tg.CloudStorage.setItem("values", json); setStatus("сохранено в Telegram ☁️"); return; } catch(e){}
+  }
+  try { localStorage.setItem(LS_KEY, json); setStatus("сохранено локально"); } catch(e){ setStatus("не удалось сохранить"); }
+}
+async function loadState(){
+  if (useCloud){
+    try {
+      const v = await new Promise(res => tg.CloudStorage.getItem("values", (err,val)=>res(err?null:val)));
+      if (v) return JSON.parse(v).values;
+    } catch(e){}
+  }
+  try { const v = localStorage.getItem(LS_KEY); return v ? JSON.parse(v).values : null; } catch(e){ return null; }
+}
+
+
+const values = new Array(TOTAL).fill(null);
+const cells = [];
+
+function constInfo(name){
+  for (const e of CONSTANTS) if (e[0]===name) return {type:e[1], need:(e[2]==null?2:e[2])};
+  return {type:"", need:2};
+}
+
+function buildGrid(){
+  const grid=document.getElementById("grid"), row=document.getElementById("bottomRow");
+  for (let i=0;i<TOTAL;i++){
+    const d=document.createElement("div");
+    d.className="cell";
+    d.addEventListener("click",()=>openSheet(i));
+    
+    if (i < COLS*ROWS_MAIN) {
+      grid.appendChild(d);
+    } else {
+      row.appendChild(d);
+    }
+    cells.push(d);
+  }
+}
+
+function refresh(){
+  const counts={};
+  for (const v of values) if (v) counts[v]=(counts[v]||0)+1;
+  cells.forEach((el,i)=>{
+    const v=values[i];
+    el.textContent = v ? (SYMBOLS[v] || v) : "";
+    let dup=false, color="#ddd";
+    if (v){
+      const info=constInfo(v);
+      color=TYPE_COLORS[info.type]||"#ddd";
+      dup=(counts[v]||0)>=info.need;
+    }
+    el.classList.toggle("dup", dup);
+    el.style.color=color;
+  });
+}
+
+function setValue(i,v){ values[i]=v; refresh(); saveState(values); }
+
+
+const sheet=document.getElementById("sheet"), backdrop=document.getElementById("backdrop");
+let currentCell=-1;
+
+function openSheet(i){
+  currentCell=i; sheet.innerHTML="";
+  const clr=document.createElement("button");
+  clr.className="clear"; clr.textContent="✕ Очистить";
+  clr.addEventListener("click",()=>{closeSheet();setValue(i,null);});
+  sheet.appendChild(clr);
+  for (const e of CONSTANTS){
+    const name=e[0];
+    const b=document.createElement("button");
+    const info=constInfo(name);
+    b.textContent=SYMBOLS[name]? `${SYMBOLS[name]}  ${name}` : name;
+    b.style.color=TYPE_COLORS[info.type]||"#ddd";
+    b.addEventListener("click",()=>{closeSheet();setValue(i,name);});
+    sheet.appendChild(b);
+  }
+  sheet.classList.add("open"); backdrop.classList.add("open");
+}
+function closeSheet(){sheet.classList.remove("open");backdrop.classList.remove("open");}
+backdrop.addEventListener("click",closeSheet);
+
+
+document.getElementById("btnClear").addEventListener("click",()=>{
+  for (let i=0;i<TOTAL;i++) values[i]=null;
+  refresh(); saveState(values); setStatus("очищено");
+});
+
+document.getElementById("btnSave")?.addEventListener("click",async ()=>{
+  const json = JSON.stringify({values}, null, 2);
+  
+  
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(json);
+      setStatus("JSON скопирован в буфер обмена (вставь в файл вручную)");
+      return;
+    }
+  } catch(e) {}
+  
+  
+  try {
+    const ta = document.getElementById("clipboardArea");
+    ta.value = json;
+    ta.select();
+    document.execCommand("copy");
+    setStatus("JSON скопирован в буфер (вставь в файл вручную)");
+    return;
+  } catch(e) {}
+  
+  
+  const result = prompt("Скопируйте JSON и сохраните в файл constants.json:", json);
+  if (result !== null) {
+    setStatus("JSON скопирован через диалог");
+  }
+});
+
+document.getElementById("btnLoad")?.addEventListener("click",()=>{
+  
+  const input = prompt("Вставьте JSON (или отмените для выбора файла):", "");
+  if (input === null) {
+    
+    document.getElementById("fileInput").click();
+    return;
+  }
+  try {
+    const data = JSON.parse(input);
+    for (let i=0;i<TOTAL;i++) values[i]=(data.values&&data.values[i])||null;
+    refresh(); saveState(values); setStatus("загружено из вставленного текста");
+  } catch(e) {
+    setStatus("битый JSON");
+  }
+});
+
+const fileInput=document.getElementById("fileInput");
+if (fileInput) {
+  fileInput.addEventListener("change",async e=>{
+    const f=e.target.files[0]; if(!f) return;
+    try{
+      const data=JSON.parse(await f.text());
+      for (let i=0;i<TOTAL;i++) values[i]=(data.values&&data.values[i])||null;
+      refresh(); saveState(values); setStatus("загружено из файла");
+    }catch(err){setStatus("битый файл");}
+    e.target.value="";
+  });
+}
+
+
+buildGrid(); refresh();
+loadState().then(v=>{ if(v){ for(let i=0;i<TOTAL;i++) values[i]=v[i]||null; refresh(); }});
+</script>
+</body>
+</html>
